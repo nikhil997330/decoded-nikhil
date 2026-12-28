@@ -7,3 +7,4 @@ werkzeug>=3.0
 rich>=13.7
 flask>=3.0
 gunicorn>=21.2
+httpx>=0.27

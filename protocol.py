@@ -814,17 +814,36 @@ def _extract_major(raw):
     raise RuntimeError(
         f"JWT/keys not found in MajorLogin (body {len(raw)} bytes)")
 
-def _major_login(open_id, at):
-    body = aes_enc(_build_major(open_id, at, "4"))
+def _ob56_payloads(open_id, at, platform="4", region=REGION):
+    """Build matched (MajorLogin, GetLoginData) OB56 payloads with GGRE field 108."""
+    try:
+        from midx_bridge import build_ob56_login_payloads
+        return build_ob56_login_payloads(open_id, at, platform=str(platform), region=region)
+    except Exception:
+        return None, None, "2022.3.47f1", RELEASE_VERSION
+
+
+def _major_login(open_id, at, body=None, unity_ver=None, rel_ver=None):
+    if body is None:
+        ml, _ld, uv, rv = _ob56_payloads(open_id, at, "4", REGION)
+        body = ml if ml is not None else aes_enc(_build_major(open_id, at, "4"))
+        unity_ver = unity_ver or uv
+        rel_ver = rel_ver or rv
+    unity_ver = unity_ver or "2018.4.12f1"
+    rel_ver = rel_ver or RELEASE_VERSION
+    major_host = urlsplit(MAJOR_LOGIN_URL).netloc or "loginbp.ppmainecoonghj.com"
     try:
         r = _request("POST", MAJOR_LOGIN_URL, data=body, headers={
-            "Host": "loginbp.ppmainecoonghj.com",
-            "User-Agent": "UnityPlayer/2022.3.47f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-            "Accept": "*/*", "X-GA-SV": str(int(time.time())),
-            "Authorization": "Bearer ", "X-GA": "v1 1",
-            "ReleaseVersion": RELEASE_VERSION,
+            "Host": major_host,
+            "User-Agent": f"UnityPlayer/{unity_ver} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            "Accept": "*/*",
+            "Accept-Encoding": "deflate, gzip",
+            "X-GA-SV": str(int(time.time())),
+            "Authorization": "Bearer",
+            "X-GA": "v1 1",
+            "ReleaseVersion": rel_ver,
             "Content-Type": "application/x-www-form-urlencoded",
-            "X-Unity-Version": "2022.3.47f1",
+            "X-Unity-Version": unity_ver,
             "Content-Length": str(len(body)),
         }, timeout=MAJOR_TIMEOUT, verify=TLS_VERIFY)
     except requests.RequestException as exc:
@@ -835,44 +854,55 @@ def _major_login(open_id, at):
             f"MajorLogin HTTP {r.status_code}: {r.text[:200]}")
     return _extract_major(r.content)
 
-def _get_login_data(jwt, open_id, at):
-    body = aes_enc(_serialize({
-        3: time.strftime("%Y-%m-%d %H:%M:%S"),
-        4: "free fire", 5: 1, 7: CLIENT_VERSION,
-        8: "Android OS 10 / API-29 (QKQ1.190828.002/V12.0.3.0.QFBCNXM)",
-        9: "Handheld",
-        10: "Singtel", 11: "WIFI", 12: 1280, 13: 720, 14: "320",
-        15: "ARM64 FP ASIMD AES | 2256 | 8", 16: 5618,
-        17: "Mali-G610",
-        18: "OpenGL ES 3.2 v1.g12p0-01eac0.d80164e2f5b37cc3667103831c67a8c0",
-        19: "Google|c59691bd-9018-493a-9265-77e452c9685e",
-        20: "69.17.15.181", 21: "en", 22: open_id, 23: "4", 24: "Handheld",
-        25: "Xiaomi MI 9 SE",
-        29: at, 30: 1, 41: "Singtel", 42: "WIFI",
-        57: "7428b253defc164018c604a1ebbfebdf",
-        60: 51974, 61: 15445, 62: 2107, 64: 15573,
-        65: 51974, 66: 15573, 67: 51974, 73: 1,
-        74: "/data/app/com.garena.game.ffi-_qOqfEiPn62i770BVuEIqg==/lib/arm64", 76: 3, 77: "c36f629f511d029e451d306176defc22|/data/app/com.garena.game.ffi-_qOqfEiPn62i770BVuEIqg==/base.apk", 78: 3, 79: 2,
-        81: "64", 83: "2019121492",
-        86: "OpenGLES2", 87: 4095, 88: 4,
-        90: "Memphis", 91: "TN", 92: 12862, 93: "android_max",
-        94: "KqsHTyZ1qCN3SwgTaxpYptJDnON50AgjEYkamKVH2uiGn5odITjnZJhGwoTfx5//D3Q8Orn2XECnF3FZKoqL/DIs3EeUN+3ii7Gv0DyQQI2/BlRN",
-        95: 21111107, 96: '{"cur_rate":[60,45,30],"support_etc2":false}',
-        97: 1, 98: 1, 99: "0", 100: "4", 102: "",
-        104: 95200, 105: 1,
-        106: "https://dl-tata.freefireind.in/live/ABHotUpdates/|https://core-tata.freefireind.in/live/ABHotUpdates/|6a424c8e961f5b2ca2bb70259b5a2685",
-        107: "1.caeafc5795425ebd",
-        108: _DEVICE_BLOB,
-    }))
+def _get_login_data(jwt, open_id, at, body=None, unity_ver=None, rel_ver=None):
+    if body is None:
+        _ml, ld, uv, rv = _ob56_payloads(open_id, at, "4", REGION)
+        if ld is not None:
+            body = ld
+            unity_ver = unity_ver or uv
+            rel_ver = rel_ver or rv
+        else:
+            body = aes_enc(_serialize({
+                3: time.strftime("%Y-%m-%d %H:%M:%S"),
+                4: "free fire", 5: 1, 7: CLIENT_VERSION,
+                8: "Android OS 10 / API-29 (QKQ1.190828.002/V12.0.3.0.QFBCNXM)",
+                9: "Handheld",
+                10: "Singtel", 11: "WIFI", 12: 1280, 13: 720, 14: "320",
+                15: "ARM64 FP ASIMD AES | 2256 | 8", 16: 5618,
+                17: "Mali-G610",
+                18: "OpenGL ES 3.2 v1.g12p0-01eac0.d80164e2f5b37cc3667103831c67a8c0",
+                19: "Google|c59691bd-9018-493a-9265-77e452c9685e",
+                20: "69.17.15.181", 21: "en", 22: open_id, 23: "4", 24: "Handheld",
+                25: "Xiaomi MI 9 SE",
+                29: at, 30: 1, 41: "Singtel", 42: "WIFI",
+                57: "7428b253defc164018c604a1ebbfebdf",
+                60: 51974, 61: 15445, 62: 2107, 64: 15573,
+                65: 51974, 66: 15573, 67: 51974, 73: 1,
+                74: "/data/app/com.garena.game.ffi-_qOqfEiPn62i770BVuEIqg==/lib/arm64", 76: 3, 77: "c36f629f511d029e451d306176defc22|/data/app/com.garena.game.ffi-_qOqfEiPn62i770BVuEIqg==/base.apk", 78: 3, 79: 2,
+                81: "64", 83: "2019121492",
+                86: "OpenGLES2", 87: 4095, 88: 4,
+                90: "Memphis", 91: "TN", 92: 12862, 93: "android_max",
+                94: "KqsHTyZ1qCN3SwgTaxpYptJDnON50AgjEYkamKVH2uiGn5odITjnZJhGwoTfx5//D3Q8Orn2XECnF3FZKoqL/DIs3EeUN+3ii7Gv0DyQQI2/BlRN",
+                95: 21111107, 96: '{"cur_rate":[60,45,30],"support_etc2":false}',
+                97: 1, 98: 1, 99: "0", 100: "4", 102: "",
+                104: 95200, 105: 1,
+                106: "https://dl-tata.freefireind.in/live/ABHotUpdates/|https://core-tata.freefireind.in/live/ABHotUpdates/|6a424c8e961f5b2ca2bb70259b5a2685",
+                107: "1.caeafc5795425ebd",
+                108: _DEVICE_BLOB,
+            }))
+    unity_ver = unity_ver or "2018.4.12f1"
+    rel_ver = rel_ver or RELEASE_VERSION
     try:
         r = _request("POST", f"https://{GETLOGIN_HOST}/GetLoginData", data=body, headers={
             "Host": GETLOGIN_HOST,
-            "User-Agent": "UnityPlayer/2022.3.47f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-            "Accept": "*/*", "X-GA-SV": str(int(time.time())),
+            "User-Agent": f"UnityPlayer/{unity_ver} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            "Accept": "*/*",
+            "Accept-Encoding": "deflate, gzip",
+            "X-GA-SV": str(int(time.time())),
             "Authorization": f"Bearer {jwt}", "X-GA": "v1 1",
-            "ReleaseVersion": RELEASE_VERSION,
+            "ReleaseVersion": rel_ver,
             "Content-Type": "application/x-www-form-urlencoded",
-            "X-Unity-Version": "2022.3.47f1",
+            "X-Unity-Version": unity_ver,
             "Content-Length": str(len(body)),
         }, timeout=GETLOGIN_TIMEOUT, verify=TLS_VERIFY)
     except requests.RequestException as exc:
@@ -882,7 +912,7 @@ def _get_login_data(jwt, open_id, at):
         raise RuntimeError(
             f"GetLoginData HTTP {r.status_code}: {r.text[:200]}")
     raw = r.content
-    for off in (0, 64):
+    for off in (0, 64, 48, 32, 16, 8, 4):
         if len(raw) <= off: continue
         root = parse_proto(raw[off:])
         online = _first(root, 14)
@@ -898,8 +928,11 @@ def _get_login_data(jwt, open_id, at):
 
 def login(uid, pwd):
     oid, at = _oauth(uid, pwd)
-    jwt, key, iv, acc, kts = _major_login(oid, at)
-    gld = _get_login_data(jwt, oid, at)
+    ml_body, ld_body, unity_ver, rel_ver = _ob56_payloads(oid, at, "4", REGION)
+    jwt, key, iv, acc, kts = _major_login(
+        oid, at, body=ml_body, unity_ver=unity_ver, rel_ver=rel_ver)
+    gld = _get_login_data(
+        jwt, oid, at, body=ld_body, unity_ver=unity_ver, rel_ver=rel_ver)
     host, port = gld["online"].rsplit(":", 1)
     return {"jwt": jwt, "key": key, "iv": iv, "acc_id": acc, "kts": kts,
             "host": host, "port": int(port),

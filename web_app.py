@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""JNL CRAFTS — Private Admin Web Control Panel for Railway."""
+"""JNL CRAFTS — Private Admin Web Control Panel for Railway (with MIDX OB56 Generator)."""
 from __future__ import annotations
+import collections
 import hmac
 import json
 import os
@@ -8,12 +9,14 @@ import re
 import secrets
 import sqlite3
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import wraps
 from pathlib import Path
 
 from flask import (
-    Flask, jsonify, redirect, render_template_string,
+    Flask, Response, jsonify, redirect, render_template_string,
     request, session, url_for
 )
 
@@ -49,6 +52,11 @@ app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024  # 32 MB upload limit (10,00
 
 manager = RunnerManager()
 
+VALID_REGIONS = [
+    "IND", "BD", "SG", "ID", "PK", "ME", "TH", "VN",
+    "MY", "PH", "BR", "EU", "US", "SAC", "TW", "CIS",
+]
+
 
 def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
@@ -60,7 +68,7 @@ def _db() -> sqlite3.Connection:
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
     c.execute("PRAGMA busy_timeout=15000")
-    # WAL keeps /api/status reads fast while the runner writes logs/status.
+    # WAL keeps /api/status reads fast while the runner/generator writes logs/status.
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA synchronous=NORMAL")
     return c
@@ -126,6 +134,211 @@ def init_db() -> int:
 
 
 OWNER_ID = init_db()
+
+
+def _log_db(level: str, message: str) -> None:
+    stamp = _now()
+    print(f"[{stamp[-8:]}] [{level.upper()}] {message}", flush=True)
+    try:
+        with _db() as db:
+            db.execute(
+                "INSERT INTO bot_logs(user_id,level,message,created_at) VALUES(?,?,?,?)",
+                (OWNER_ID, level, message[:900], stamp),
+            )
+            db.commit()
+    except Exception:
+        pass
+
+
+def _save_generated_account(uid: str, password: str) -> int:
+    """Persist one newly generated account immediately into bot_accounts."""
+    stamp = _now()
+    with _db() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO bot_accounts(user_id,uid,password,status,fail_streak,last_error,created_at,updated_at)"
+            " VALUES(?,?,?,'idle',0,NULL,?,?)",
+            (OWNER_ID, uid, password, stamp, stamp),
+        )
+        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('accounts_seeded','1')")
+        db.commit()
+        total = db.execute("SELECT COUNT(*) FROM bot_accounts WHERE user_id=?", (OWNER_ID,)).fetchone()[0]
+    return int(total or 0)
+
+
+class AccountGenManager:
+    """Background MIDX OB56 guest account generator with immediate SQLite auto-save."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.running = False
+        self.stopping = False
+        self.target = 0
+        self.done = 0
+        self.failed = 0
+        self.region = "IND"
+        self.prefix = "MIDx_"
+        self.active_mode = True
+        self.workers = 2
+        self._logs: collections.deque = collections.deque(maxlen=80)
+
+    def _add_log(self, level: str, msg: str, also_bot_log: bool = False) -> None:
+        entry = {"time": _now()[-8:], "level": level, "message": msg[:400]}
+        with self._lock:
+            self._logs.append(entry)
+        if also_bot_log:
+            _log_db(level, msg)
+        else:
+            print(f"[{entry['time']}] [GEN/{level.upper()}] {msg}", flush=True)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "running": self.running,
+                "stopping": self.stopping,
+                "target": self.target,
+                "done": self.done,
+                "failed": self.failed,
+                "region": self.region,
+                "prefix": self.prefix,
+                "active_mode": self.active_mode,
+                "workers": self.workers,
+                "logs": list(self._logs),
+            }
+
+    def start(self, count: int, region: str, prefix: str, active_mode: bool, workers: int) -> None:
+        with self._lock:
+            if self.running:
+                raise RuntimeError("Account generator is already running.")
+            self._stop_ev.clear()
+            self.running = True
+            self.stopping = False
+            self.target = count
+            self.done = 0
+            self.failed = 0
+            self.region = region
+            self.prefix = prefix
+            self.active_mode = active_mode
+            self.workers = workers
+            self._logs.clear()
+
+        self._thread = threading.Thread(
+            target=self._run_worker,
+            name="midx-account-gen",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> bool:
+        with self._lock:
+            if not self.running:
+                return False
+            self.stopping = True
+            self._stop_ev.set()
+        self._add_log("warn", "Stop requested — finishing in-flight request(s), all created accounts are already saved.", also_bot_log=True)
+        return True
+
+    def _run_worker(self) -> None:
+        try:
+            from midx_bridge import get_account_generator
+            gen_cls = get_account_generator(DATA_DIR / "generated")
+        except Exception as exc:
+            self._add_log("error", f"Failed to load MIDX generator: {exc}", also_bot_log=True)
+            with self._lock:
+                self.running = False
+                self.stopping = False
+            return
+
+        mode_str = "ACTIVE" if self.active_mode else "NON-ACTIVE"
+        self._add_log(
+            "info",
+            f"Generator started · target={self.target} · region={self.region} · prefix={self.prefix!r} · mode={mode_str} · workers={self.workers}",
+            also_bot_log=True,
+        )
+
+        def _one_task(idx: int) -> None:
+            if self._stop_ev.is_set():
+                return
+
+            def _cb(msg: str) -> None:
+                clean = str(msg or "").strip()
+                if not clean:
+                    return
+                lvl = "warn" if ("429" in clean or "⚠" in clean or "err" in clean.lower()) else "info"
+                self._add_log(lvl, f"[#{idx}/{self.target}] {clean}", also_bot_log=False)
+
+            acc = None
+            for attempt in range(2):
+                if self._stop_ev.is_set():
+                    return
+                try:
+                    acc = gen_cls.create_one(
+                        region=self.region,
+                        prefix=self.prefix,
+                        active_mode=self.active_mode,
+                        callback=_cb,
+                    )
+                except Exception as exc:
+                    self._add_log("warn", f"[#{idx}/{self.target}] error: {exc}", also_bot_log=False)
+                    acc = None
+                if isinstance(acc, dict) and acc.get("uid") and acc.get("password"):
+                    break
+                if attempt == 0 and not self._stop_ev.is_set():
+                    time.sleep(0.8)
+
+            if isinstance(acc, dict) and acc.get("uid") and acc.get("password"):
+                uid = str(acc["uid"]).strip()
+                pwd = str(acc["password"]).strip()
+                nick = str(acc.get("name") or "").strip()
+                aid = str(acc.get("account_id") or "").strip()
+                total_db = _save_generated_account(uid, pwd)
+                with self._lock:
+                    self.done += 1
+                    cur_done = self.done
+                extra = f" · nick={nick}" if nick else ""
+                if aid:
+                    extra += f" · game_id={aid}"
+                self._add_log(
+                    "ok",
+                    f"Saved [{cur_done}/{self.target}] UID={uid}{extra} (DB total: {total_db})",
+                    also_bot_log=True,
+                )
+            else:
+                if not self._stop_ev.is_set():
+                    with self._lock:
+                        self.failed += 1
+                    self._add_log("warn", f"[#{idx}/{self.target}] Failed to generate account.", also_bot_log=False)
+
+        try:
+            with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="midx-gen") as pool:
+                futures = []
+                for idx in range(1, self.target + 1):
+                    if self._stop_ev.is_set():
+                        break
+                    futures.append(pool.submit(_one_task, idx))
+                for fut in as_completed(futures):
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
+        finally:
+            with self._lock:
+                done_cnt = self.done
+                fail_cnt = self.failed
+                tgt = self.target
+                stopped = self._stop_ev.is_set()
+                self.running = False
+                self.stopping = False
+            status_word = "stopped" if stopped else "finished"
+            self._add_log(
+                "info",
+                f"Generator {status_word} · saved {done_cnt}/{tgt} account(s) ({fail_cnt} failed).",
+                also_bot_log=True,
+            )
+
+
+gen_manager = AccountGenManager()
 
 
 def login_required(fn):
@@ -230,33 +443,39 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   body{background:#090d16;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;padding:14px;max-width:980px;margin:0 auto}
-  .top{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;padding:14px 16px;background:#111827;border:1px solid #1e293b;border-radius:14px}
+  .top{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;padding:14px 16px;background:#111827;border:1px solid #1e293b;border-radius:14px;gap:8px;flex-wrap:wrap}
   .brand{font-size:18px;font-weight:800;color:#22d3ee;letter-spacing:1.5px}
-  .badge{font-size:12px;padding:4px 10px;border-radius:999px;font-weight:700}
+  .badge{font-size:11px;padding:4px 10px;border-radius:999px;font-weight:700}
   .b-run{background:#052e16;color:#4ade80;border:1px solid #16a34a}
+  .b-gen{background:#422006;color:#facc15;border:1px solid #ca8a04}
   .b-idle{background:#1e293b;color:#94a3b8;border:1px solid #334155}
-  .logout{color:#f87171;text-decoration:none;font-size:13px;font-weight:600;margin-left:12px}
+  .logout{color:#f87171;text-decoration:none;font-size:13px;font-weight:600;margin-left:10px}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:16px}
   .stat{background:#111827;border:1px solid #1e293b;border-radius:12px;padding:12px;text-align:center}
   .stat .v{font-size:22px;font-weight:800;color:#38bdf8}
   .stat .k{font-size:11px;color:#94a3b8;margin-top:2px;text-transform:uppercase}
   .card{background:#111827;border:1px solid #1e293b;border-radius:14px;padding:16px;margin-bottom:16px}
-  .card h2{font-size:15px;color:#22d3ee;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center}
-  .row{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+  .card h2{font-size:15px;color:#22d3ee;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+  .row{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}
   label{display:block;font-size:12px;color:#94a3b8;margin-bottom:4px;margin-top:8px}
   input,textarea,select{width:100%;padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:14px;outline:none}
-  input:focus,textarea:focus{border-color:#22d3ee}
+  input:focus,textarea:focus,select:focus{border-color:#22d3ee}
   .btns{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
-  button{padding:11px 18px;border:none;border-radius:10px;font-weight:700;font-size:14px;cursor:pointer}
+  button,a.btn-link{padding:11px 16px;border:none;border-radius:10px;font-weight:700;font-size:14px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
   .btn-start{background:#10b981;color:#022c22;flex:1}
   .btn-stop{background:#ef4444;color:#fff;flex:1}
+  .btn-gold{background:#f59e0b;color:#271500;flex:1}
   .btn-blue{background:#06b6d4;color:#042f2e}
+  .btn-slate{background:#334155;color:#e2e8f0}
   .btn-danger{background:#7f1d1d;color:#fecaca}
   .toast{padding:10px 14px;border-radius:10px;margin-bottom:14px;font-size:13px;display:none}
   .t-ok{background:#052e16;border:1px solid #16a34a;color:#86efac}
   .t-err{background:#450a0a;border:1px solid #dc2626;color:#fca5a5}
-  .logs{background:#020617;border:1px solid #1e293b;border-radius:10px;padding:12px;height:280px;overflow-y:auto;font-family:ui-monospace,monospace;font-size:12px;line-height:1.5}
+  .logs{background:#020617;border:1px solid #1e293b;border-radius:10px;padding:12px;height:260px;overflow-y:auto;font-family:ui-monospace,monospace;font-size:12px;line-height:1.5}
+  .logs-sm{height:150px;margin-top:12px}
   .l-ok{color:#4ade80}.l-warn{color:#facc15}.l-err{color:#f87171}.l-info{color:#cbd5e1}
+  .prog-wrap{background:#0f172a;border:1px solid #1e293b;border-radius:999px;height:12px;overflow:hidden;margin-top:12px}
+  .prog-bar{height:100%;background:linear-gradient(90deg,#f59e0b,#10b981);width:0%;transition:width .3s}
   table{width:100%;border-collapse:collapse;font-size:12px}
   th,td{padding:8px 6px;border-bottom:1px solid #1e293b;text-align:left}
   th{color:#94a3b8}
@@ -269,8 +488,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <body>
 <div class="top">
   <div class="brand">JNL CRAFTS</div>
-  <div>
-    <span id="runBadge" class="badge b-idle">IDLE</span>
+  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+    <span id="genBadge" class="badge b-idle">GEN IDLE</span>
+    <span id="runBadge" class="badge b-idle">RUNNER IDLE</span>
     <a class="logout" href="/logout">Logout</a>
   </div>
 </div>
@@ -302,7 +522,50 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div class="card">
-  <h2>2. Add / Replace Accounts (1,000 – 10,000+ supported)</h2>
+  <h2>2. Generate Accounts (MIDX OB56 Auto-Save) <span style="font-size:11px;color:#facc15" id="genInfo">Idle · 0/0</span></h2>
+  <div class="row">
+    <div><label>Count (1 – 5000)</label><input id="genCount" type="number" value="10" min="1" max="5000"></div>
+    <div>
+      <label>Region</label>
+      <select id="genRegion">
+        <option value="IND" selected>IND (India)</option>
+        <option value="BD">BD (Bangladesh)</option>
+        <option value="SG">SG (Singapore)</option>
+        <option value="ID">ID (Indonesia)</option>
+        <option value="PK">PK (Pakistan)</option>
+        <option value="ME">ME (Middle East)</option>
+        <option value="TH">TH (Thailand)</option>
+        <option value="VN">VN (Vietnam)</option>
+        <option value="MY">MY (Malaysia)</option>
+        <option value="PH">PH (Philippines)</option>
+        <option value="BR">BR (Brazil)</option>
+        <option value="EU">EU (Europe)</option>
+        <option value="US">US (North America)</option>
+        <option value="SAC">SAC (South America)</option>
+        <option value="TW">TW (Taiwan)</option>
+        <option value="CIS">CIS</option>
+      </select>
+    </div>
+    <div><label>Name Prefix</label><input id="genPrefix" value="MIDx_" placeholder="MIDx_"></div>
+    <div>
+      <label>Mode</label>
+      <select id="genActive">
+        <option value="1" selected>Active (Full OB56)</option>
+        <option value="0">Non-Active (Fast)</option>
+      </select>
+    </div>
+    <div><label>Workers (1–4)</label><input id="genWorkers" type="number" value="2" min="1" max="4"></div>
+  </div>
+  <div class="btns">
+    <button class="btn-gold" onclick="startGenerate()">⚡ START GENERATE</button>
+    <button class="btn-stop" onclick="stopGenerate()">■ STOP GENERATE</button>
+  </div>
+  <div class="prog-wrap"><div id="genBar" class="prog-bar"></div></div>
+  <div id="genLogsBox" class="logs logs-sm">Every generated account auto-saves immediately into the database.</div>
+</div>
+
+<div class="card">
+  <h2>3. Add / Replace Accounts (1,000 – 10,000+ supported)</h2>
   <label>Upload JSON or TXT file</label>
   <input id="accFile" type="file" accept=".json,.txt">
   <label>Or Paste Accounts (JSON or uid:password per line)</label>
@@ -318,12 +581,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   </div>
   <div class="btns">
     <button class="btn-blue" onclick="uploadAccounts()">⬆ UPLOAD / ADD ACCOUNTS</button>
+    <a class="btn-link btn-slate" href="/api/accounts/export">⬇ EXPORT JSON</a>
     <button class="btn-danger" onclick="clearAccounts()">🗑 CLEAR ALL ACCOUNTS</button>
   </div>
 </div>
 
 <div class="card">
-  <h2>3. Manage Accounts <span style="font-size:11px;color:#94a3b8" id="accInfo"></span></h2>
+  <h2>4. Manage Accounts <span style="font-size:11px;color:#94a3b8" id="accInfo"></span></h2>
   <div class="btns" style="margin-top:0">
     <button class="btn-danger" onclick="deleteFailedAccounts()">🗑 DELETE REJECTED / FAILED ACCOUNTS</button>
   </div>
@@ -336,12 +600,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div class="card">
-  <h2>4. Live Logs <span style="font-size:11px;color:#94a3b8" id="runInfo">Auto-refresh 1s</span></h2>
+  <h2>5. Live Logs <span style="font-size:11px;color:#94a3b8" id="runInfo">Auto-refresh 1s</span></h2>
   <div id="logsBox" class="logs">Waiting for logs...</div>
 </div>
 
 <div class="card">
-  <h2>5. Recent Run History</h2>
+  <h2>6. Recent Run History</h2>
   <div style="overflow-x:auto">
     <table>
       <thead><tr><th>ID</th><th>Map</th><th>Status</th><th>Joined</th><th>Points</th><th>Started</th></tr></thead>
@@ -375,6 +639,27 @@ async function startSession(){
 
 async function stopSession(){
   const r=await fetch('/api/stop',{method:'POST'});
+  const j=await r.json();
+  showToast(j.message||j.error, j.ok);
+  refresh();
+}
+
+async function startGenerate(){
+  const body={
+    count:Number(document.getElementById('genCount').value||10),
+    region:document.getElementById('genRegion').value||'IND',
+    prefix:document.getElementById('genPrefix').value||'MIDx_',
+    active_mode:document.getElementById('genActive').value==='1',
+    workers:Number(document.getElementById('genWorkers').value||2)
+  };
+  const r=await fetch('/api/generate/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j=await r.json();
+  showToast(j.message||j.error, j.ok);
+  refresh();
+}
+
+async function stopGenerate(){
+  const r=await fetch('/api/generate/stop',{method:'POST'});
   const j=await r.json();
   showToast(j.message||j.error, j.ok);
   refresh();
@@ -433,27 +718,48 @@ async function refresh(){
     document.getElementById('sJoined').textContent=d.latest ? (d.latest.joined+'/'+d.latest.total_bots) : '0';
     document.getElementById('sPoints').textContent=d.latest ? d.latest.points : 0;
     document.getElementById('sLikes').textContent=d.likes||0;
+
     const b=document.getElementById('runBadge');
-    b.textContent=d.running?'RUNNING':'IDLE';
+    b.textContent=d.running?'RUNNER LIVE':'RUNNER IDLE';
     b.className='badge '+(d.running?'b-run':'b-idle');
+
+    if(d.generator){
+      const g=d.generator;
+      const gb=document.getElementById('genBadge');
+      gb.textContent=g.running?(g.stopping?'GEN STOPPING':`GEN ${g.done}/${g.target}`):'GEN IDLE';
+      gb.className='badge '+(g.running?'b-gen':'b-idle');
+      const pct=g.target>0?Math.min(100,Math.round(((g.done+g.failed)/g.target)*100)):0;
+      document.getElementById('genBar').style.width=pct+'%';
+      document.getElementById('genInfo').textContent=
+        (g.running?'Running':'Idle')+` · ${g.done}/${g.target} saved · ${g.failed} failed`;
+      if(g.logs && g.logs.length){
+        const glb=document.getElementById('genLogsBox');
+        glb.innerHTML=g.logs.map(l=>{
+          const cls=l.level==='ok'?'l-ok':(l.level==='warn'?'l-warn':(l.level==='error'?'l-err':'l-info'));
+          return `<div class="${cls}">[${esc(l.time)}] [${esc(l.level.toUpperCase())}] ${esc(l.message)}</div>`;
+        }).join('');
+        glb.scrollTop=glb.scrollHeight;
+      }
+    }
+
     if(d.latest){
       document.getElementById('runInfo').textContent='Run #'+d.latest.id+' · '+d.latest.status.toUpperCase();
     }
     const lb=document.getElementById('logsBox');
     lb.innerHTML=d.logs.map(l=>{
       const cls=l.level==='ok'?'l-ok':(l.level==='warn'?'l-warn':(l.level==='error'?'l-err':'l-info'));
-      return `<div class="${cls}">[${l.time}] [${l.level.toUpperCase()}] ${l.message.replace(/</g,'&lt;')}</div>`;
+      return `<div class="${cls}">[${l.time}] [${l.level.toUpperCase()}] ${esc(l.message)}</div>`;
     }).join('') || '<div class="l-info">No logs yet.</div>';
     lb.scrollTop=lb.scrollHeight;
 
     document.getElementById('histBody').innerHTML=d.history.map(h=>
-      `<tr><td>#${h.id}</td><td>${h.map_code.slice(0,12)}...</td><td>${h.status}</td><td>${h.joined}/${h.total_bots}</td><td>${h.points}</td><td>${h.started_at}</td></tr>`
+      `<tr><td>#${h.id}</td><td>${esc(h.map_code.slice(0,12))}...</td><td>${esc(h.status)}</td><td>${h.joined}/${h.total_bots}</td><td>${h.points}</td><td>${esc(h.started_at)}</td></tr>`
     ).join('');
 
     if(ar.ok){
       const a=await ar.json();
       const list=a.accounts||[];
-      document.getElementById('accInfo').textContent=list.length+' saved · '+a.failed+' failed/rejected';
+      document.getElementById('accInfo').textContent=list.length+' shown · '+a.total+' total · '+a.failed+' failed/rejected';
       document.getElementById('accBody').innerHTML=list.map(x=>
         `<tr><td>#${x.id}</td><td>${esc(x.uid)}</td>`+
         `<td class="st-${esc(x.status)}">${esc(x.status)}</td>`+
@@ -465,7 +771,7 @@ async function refresh(){
   }catch(e){}
 }
 refresh();
-setInterval(refresh, 1000);
+setInterval(refresh, 1200);
 </script>
 </body>
 </html>"""
@@ -522,6 +828,7 @@ def api_status():
         "ok": True,
         "running": manager.is_running(OWNER_ID),
         "likes": manager.activity_counts(OWNER_ID).get("likes", 0),
+        "generator": gen_manager.snapshot(),
         "counts": {
             "total": c["total"] or 0,
             "idle": c["idle"] or 0,
@@ -535,6 +842,48 @@ def api_status():
         ],
         "history": [dict(r) for r in hist],
     })
+
+
+@app.route("/api/generate/start", methods=["POST"])
+@login_required
+def api_generate_start():
+    data = request.get_json(silent=True) or {}
+    try:
+        count = max(1, min(5000, int(data.get("count", 10))))
+        region = str(data.get("region") or "IND").strip().upper()
+        if region not in VALID_REGIONS:
+            region = "IND"
+        prefix = str(data.get("prefix") or "MIDx_").strip()[:12] or "MIDx_"
+        active_mode = bool(data.get("active_mode", True))
+        workers = max(1, min(4, int(data.get("workers", 2))))
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Invalid generator settings: {exc}"}), 400
+
+    try:
+        gen_manager.start(
+            count=count,
+            region=region,
+            prefix=prefix,
+            active_mode=active_mode,
+            workers=workers,
+        )
+    except RuntimeError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Failed to start generator: {exc}"}), 500
+
+    return jsonify({
+        "ok": True,
+        "message": f"Generator started for {count} {region} account(s). Each account will auto-save to DB.",
+    })
+
+
+@app.route("/api/generate/stop", methods=["POST"])
+@login_required
+def api_generate_stop():
+    if gen_manager.stop():
+        return jsonify({"ok": True, "message": "Generator stop requested. Created accounts remain saved."})
+    return jsonify({"ok": True, "message": "Generator is not running."})
 
 
 @app.route("/api/start", methods=["POST"])
@@ -555,7 +904,7 @@ def api_start():
     with _db() as db:
         rows = db.execute("SELECT * FROM bot_accounts WHERE user_id=? ORDER BY id", (OWNER_ID,)).fetchall()
         if not rows:
-            return jsonify({"ok": False, "error": "No accounts in database. Upload accounts first!"}), 400
+            return jsonify({"ok": False, "error": "No accounts in database. Generate or upload accounts first!"}), 400
         stamp = _now()
         db.execute("UPDATE bot_accounts SET status='idle',fail_streak=0,last_error=NULL WHERE user_id=?", (OWNER_ID,))
         cur = db.execute(
@@ -625,6 +974,25 @@ def api_accounts_import():
     return jsonify({"ok": True, "message": f"{action} {len(accounts)} accounts. Total now: {total}"})
 
 
+@app.route("/api/accounts/export", methods=["GET"])
+@login_required
+def api_accounts_export():
+    with _db() as db:
+        rows = db.execute(
+            "SELECT uid,password FROM bot_accounts WHERE user_id=? ORDER BY id",
+            (OWNER_ID,),
+        ).fetchall()
+    payload = json.dumps(
+        [{"uid": r["uid"], "password": r["password"]} for r in rows],
+        indent=2,
+    )
+    return Response(
+        payload,
+        mimetype="application/json",
+        headers={"Content-Disposition": "attachment; filename=accounts_export.json"},
+    )
+
+
 @app.route("/api/accounts/clear", methods=["POST"])
 @login_required
 def api_accounts_clear():
@@ -643,9 +1011,13 @@ def api_accounts_clear():
 def api_accounts_list():
     with _db() as db:
         rows = db.execute(
-            "SELECT id,uid,status,last_error,matches_joined,updated_at FROM bot_accounts WHERE user_id=? ORDER BY id LIMIT 1000",
+            "SELECT id,uid,status,last_error,matches_joined,updated_at FROM bot_accounts WHERE user_id=? ORDER BY id DESC LIMIT 1000",
             (OWNER_ID,),
         ).fetchall()
+        total = db.execute(
+            "SELECT COUNT(*) FROM bot_accounts WHERE user_id=?",
+            (OWNER_ID,),
+        ).fetchone()[0]
         failed = db.execute(
             f"SELECT COUNT(*) FROM bot_accounts WHERE user_id=? AND {FAILED_ERROR_SQL}",
             (OWNER_ID,),
@@ -653,6 +1025,7 @@ def api_accounts_list():
     return jsonify({
         "ok": True,
         "accounts": [dict(r) for r in rows],
+        "total": total or 0,
         "failed": failed or 0,
     })
 
