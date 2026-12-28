@@ -82,13 +82,13 @@ def load_midx(storage_dir: Path | str | None = None) -> Dict[str, Any]:
         ns["ACCOUNT_TXT_FILE"] = str(storage_path / "account.txt")
         ns["DEVICES_FILE"] = str(storage_path / "devices.json")
 
-        # Speed up guest registration: lower the rate-limit gap unless explicitly overridden.
+        # Guest registration rate-limit gap (original 1.6s). Lowering caused 429 server rejects.
         try:
             _gap = os.environ.get("JNL_REG_MIN_GAP")
             if _gap is not None and "_REG_MIN_GAP" in ns:
                 ns["_REG_MIN_GAP"] = float(_gap)
             elif "_REG_MIN_GAP" in ns:
-                ns["_REG_MIN_GAP"] = min(float(ns.get("_REG_MIN_GAP", 1.6)), 0.7)
+                ns["_REG_MIN_GAP"] = max(float(ns.get("_REG_MIN_GAP", 1.6)), 1.6)
         except Exception:
             pass
         _NS = ns
