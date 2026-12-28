@@ -270,6 +270,16 @@ class Runner:
             self._last_login_start = time.monotonic()
 
     def _note_rate_limit(self, uid: str):
+        # When rotating across multiple healthy proxies, do not freeze all
+        # bots globally because one proxy hit 429; that proxy is already on
+        # cooldown inside PROXY_POOL.
+        try:
+            from proxy_pool import PROXY_POOL
+            if PROXY_POOL.has_other_ready():
+                self.log("warn", "OAuth 429 on one proxy - rotating to next proxy", uid)
+                return
+        except Exception:
+            pass
         now = time.monotonic()
         if now - self._last_rate_note < 2.0:
             # 429 storm: one shared pause per 2 seconds is enough.

@@ -102,6 +102,52 @@ def _request(method: str, url: str, **kwargs):
     raise last
 
 
+def _request_with_proxy(method: str, url: str, stage: str = "oauth", **kwargs):
+    """HTTP request that rotates through PROXY_POOL when enabled for `stage`."""
+    try:
+        from proxy_pool import PROXY_POOL
+    except Exception:
+        return _request(method, url, **kwargs)
+
+    if not PROXY_POOL.should_use(stage):
+        return _request(method, url, **kwargs)
+
+    max_tries = min(4, max(1, PROXY_POOL.total_count()))
+    tried = set()
+    last_exc = None
+    last_resp = None
+
+    for _ in range(max_tries):
+        proxy = PROXY_POOL.next_proxy(exclude=tried)
+        if not proxy:
+            break
+        tried.add(proxy)
+        call_kw = dict(kwargs)
+        call_kw["proxies"] = {"http": proxy, "https": proxy}
+        try:
+            resp = _http().request(method, url, **call_kw)
+        except (requests.exceptions.ProxyError, requests.ConnectionError, requests.Timeout) as exc:
+            PROXY_POOL.mark_failed(proxy)
+            last_exc = exc
+            continue
+
+        if resp.status_code == 429 or "too_many_requests" in (resp.text or "").lower():
+            PROXY_POOL.mark_rate_limited(proxy, cooldown=60.0)
+            last_resp = resp
+            if PROXY_POOL.has_other_ready():
+                continue
+            return resp
+
+        PROXY_POOL.mark_ok(proxy)
+        return resp
+
+    if last_resp is not None:
+        return last_resp
+    if last_exc is not None:
+        raise last_exc
+    return _request(method, url, **kwargs)
+
+
 def _doh_resolve_sync(host: str):
     if host in _DOH_CACHE:
         return _DOH_CACHE[host]
@@ -691,7 +737,7 @@ async def resolve_host(h):
 # ═══════════════════════════════════════════════════════════════════════
 def _oauth(uid, pwd):
     try:
-        r = _request("POST", OAUTH_URL, headers={
+        r = _request_with_proxy("POST", OAUTH_URL, stage="oauth", headers={
             "User-Agent": "GarenaMSDK/4.0.19P9(SM-M526B ;Android 13;en;IN;)",
             "Content-Type": "application/x-www-form-urlencoded",
         }, data={
@@ -833,7 +879,7 @@ def _major_login(open_id, at, body=None, unity_ver=None, rel_ver=None):
     rel_ver = rel_ver or RELEASE_VERSION
     major_host = urlsplit(MAJOR_LOGIN_URL).netloc or "loginbp.ppmainecoonghj.com"
     try:
-        r = _request("POST", MAJOR_LOGIN_URL, data=body, headers={
+        r = _request_with_proxy("POST", MAJOR_LOGIN_URL, stage="login", data=body, headers={
             "Host": major_host,
             "User-Agent": f"UnityPlayer/{unity_ver} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
             "Accept": "*/*",
@@ -893,7 +939,7 @@ def _get_login_data(jwt, open_id, at, body=None, unity_ver=None, rel_ver=None):
     unity_ver = unity_ver or "2018.4.12f1"
     rel_ver = rel_ver or RELEASE_VERSION
     try:
-        r = _request("POST", f"https://{GETLOGIN_HOST}/GetLoginData", data=body, headers={
+        r = _request_with_proxy("POST", f"https://{GETLOGIN_HOST}/GetLoginData", stage="login", data=body, headers={
             "Host": GETLOGIN_HOST,
             "User-Agent": f"UnityPlayer/{unity_ver} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
             "Accept": "*/*",

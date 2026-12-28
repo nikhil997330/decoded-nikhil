@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""JNL CRAFTS — Private Admin Web Control Panel for Railway (with MIDX OB56 Generator)."""
+"""JNL CRAFTS — Private Admin Web Control Panel for Railway (MIDX OB56 + Proxy Rotation)."""
 from __future__ import annotations
 import collections
 import hmac
@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import wraps
 from pathlib import Path
 
+import requests
 from flask import (
     Flask, Response, jsonify, redirect, render_template_string,
     request, session, url_for
@@ -39,6 +40,7 @@ os.environ.setdefault("JNL_ROTATION", "0")
 
 import schema
 from runner import RunnerManager
+from proxy_pool import PROXY_POOL, parse_proxy_text, test_proxies_batch, mask_proxy
 
 DATA_DIR = Path(os.environ.get("JNL_DATA_DIR", str(WEB / "instance"))).expanduser()
 DB_PATH = DATA_DIR / "jnlnalso.db"
@@ -82,6 +84,36 @@ FAILED_ERROR_SQL = (
 )
 
 
+def _get_setting(db: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return str(row["value"]) if row and row["value"] is not None else default
+
+
+def _set_setting(db: sqlite3.Connection, key: str, value: str) -> None:
+    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (key, str(value)))
+
+
+def load_proxies_from_db(db: sqlite3.Connection) -> None:
+    """Restore saved proxies from SQLite settings into PROXY_POOL (or keep JNL_PROXIES env)."""
+    saved_flag = _get_setting(db, "proxy_configured", "")
+    if saved_flag == "1":
+        raw_list = _get_setting(db, "proxy_list", "")
+        enabled = _get_setting(db, "proxy_enabled", "0") == "1"
+        scope = _get_setting(db, "proxy_scope", "oauth_only")
+        proxies = parse_proxy_text(raw_list)
+        PROXY_POOL.configure(proxies, enabled=enabled, scope=scope)
+    else:
+        # If JNL_PROXIES env var populated PROXY_POOL, persist it to settings for UI visibility.
+        env_list = PROXY_POOL.raw_list()
+        if env_list:
+            snap = PROXY_POOL.snapshot()
+            _set_setting(db, "proxy_list", "\n".join(env_list))
+            _set_setting(db, "proxy_enabled", "1" if snap["enabled"] else "0")
+            _set_setting(db, "proxy_scope", snap["scope"])
+            _set_setting(db, "proxy_configured", "1")
+            db.commit()
+
+
 def seed_accounts(db: sqlite3.Connection, user_id: int) -> int:
     """Replace saved accounts with the seed file once (accounts_seeded flag)."""
     acc_file = ROOT / "accounts_500.json"
@@ -102,7 +134,7 @@ def seed_accounts(db: sqlite3.Connection, user_id: int) -> int:
         "INSERT OR IGNORE INTO bot_accounts(user_id,uid,password,status,created_at,updated_at) VALUES(?,?,?,'idle',?,?)",
         list(unique.values()),
     )
-    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('accounts_seeded','1')")
+    _set_setting(db, "accounts_seeded", "1")
     db.commit()
     return len(unique)
 
@@ -130,6 +162,12 @@ def init_db() -> int:
             except Exception as exc:
                 db.rollback()
                 print(f"[seed] failed: {exc}", flush=True)
+
+        try:
+            load_proxies_from_db(db)
+        except Exception as exc:
+            print(f"[proxy] load failed: {exc}", flush=True)
+
         return user_id
 
 
@@ -159,7 +197,7 @@ def _save_generated_account(uid: str, password: str) -> int:
             " VALUES(?,?,?,'idle',0,NULL,?,?)",
             (OWNER_ID, uid, password, stamp, stamp),
         )
-        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('accounts_seeded','1')")
+        _set_setting(db, "accounts_seeded", "1")
         db.commit()
         total = db.execute("SELECT COUNT(*) FROM bot_accounts WHERE user_id=?", (OWNER_ID,)).fetchone()[0]
     return int(total or 0)
@@ -251,9 +289,11 @@ class AccountGenManager:
             return
 
         mode_str = "ACTIVE" if self.active_mode else "NON-ACTIVE"
+        px_snap = PROXY_POOL.snapshot()
+        px_note = f" · proxies={px_snap['total']} ON" if px_snap["enabled"] else " · direct IP"
         self._add_log(
             "info",
-            f"Generator started · target={self.target} · region={self.region} · prefix={self.prefix!r} · mode={mode_str} · workers={self.workers}",
+            f"Generator started · target={self.target} · region={self.region} · prefix={self.prefix!r} · mode={mode_str} · workers={self.workers}{px_note}",
             also_bot_log=True,
         )
 
@@ -272,18 +312,39 @@ class AccountGenManager:
             for attempt in range(2):
                 if self._stop_ev.is_set():
                     return
+                sess = None
+                used_proxy = None
+                if PROXY_POOL.should_use("oauth"):
+                    used_proxy = PROXY_POOL.next_proxy()
+                    if used_proxy:
+                        sess = requests.Session()
+                        sess.proxies.update({"http": used_proxy, "https": used_proxy})
                 try:
                     acc = gen_cls.create_one(
                         region=self.region,
                         prefix=self.prefix,
+                        session=sess,
                         active_mode=self.active_mode,
                         callback=_cb,
                     )
                 except Exception as exc:
+                    if used_proxy:
+                        PROXY_POOL.mark_failed(used_proxy)
                     self._add_log("warn", f"[#{idx}/{self.target}] error: {exc}", also_bot_log=False)
                     acc = None
+                finally:
+                    if sess is not None:
+                        try:
+                            sess.close()
+                        except Exception:
+                            pass
+
                 if isinstance(acc, dict) and acc.get("uid") and acc.get("password"):
+                    if used_proxy:
+                        PROXY_POOL.mark_ok(used_proxy)
                     break
+                if used_proxy:
+                    PROXY_POOL.mark_rate_limited(used_proxy, cooldown=45.0)
                 if attempt == 0 and not self._stop_ev.is_set():
                     time.sleep(0.8)
 
@@ -448,6 +509,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .badge{font-size:11px;padding:4px 10px;border-radius:999px;font-weight:700}
   .b-run{background:#052e16;color:#4ade80;border:1px solid #16a34a}
   .b-gen{background:#422006;color:#facc15;border:1px solid #ca8a04}
+  .b-px{background:#083344;color:#22d3ee;border:1px solid #0891b2}
   .b-idle{background:#1e293b;color:#94a3b8;border:1px solid #334155}
   .logout{color:#f87171;text-decoration:none;font-size:13px;font-weight:600;margin-left:10px}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:16px}
@@ -466,13 +528,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .btn-stop{background:#ef4444;color:#fff;flex:1}
   .btn-gold{background:#f59e0b;color:#271500;flex:1}
   .btn-blue{background:#06b6d4;color:#042f2e}
+  .btn-purple{background:#8b5cf6;color:#fff}
   .btn-slate{background:#334155;color:#e2e8f0}
   .btn-danger{background:#7f1d1d;color:#fecaca}
   .toast{padding:10px 14px;border-radius:10px;margin-bottom:14px;font-size:13px;display:none}
   .t-ok{background:#052e16;border:1px solid #16a34a;color:#86efac}
   .t-err{background:#450a0a;border:1px solid #dc2626;color:#fca5a5}
   .logs{background:#020617;border:1px solid #1e293b;border-radius:10px;padding:12px;height:260px;overflow-y:auto;font-family:ui-monospace,monospace;font-size:12px;line-height:1.5}
-  .logs-sm{height:150px;margin-top:12px}
+  .logs-sm{height:140px;margin-top:12px}
   .l-ok{color:#4ade80}.l-warn{color:#facc15}.l-err{color:#f87171}.l-info{color:#cbd5e1}
   .prog-wrap{background:#0f172a;border:1px solid #1e293b;border-radius:999px;height:12px;overflow:hidden;margin-top:12px}
   .prog-bar{height:100%;background:linear-gradient(90deg,#f59e0b,#10b981);width:0%;transition:width .3s}
@@ -483,12 +546,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .st-idle{color:#94a3b8}.st-online{color:#4ade80}.st-offline{color:#f87171}.st-banned{color:#f472b6}
   .acc-wrap{max-height:320px;overflow-y:auto;overflow-x:auto}
   .muted{color:#64748b}
+  .hint{font-size:11px;color:#94a3b8;margin-top:6px;line-height:1.45}
 </style>
 </head>
 <body>
 <div class="top">
   <div class="brand">JNL CRAFTS</div>
   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+    <span id="pxBadge" class="badge b-idle">PROXIES OFF</span>
     <span id="genBadge" class="badge b-idle">GEN IDLE</span>
     <span id="runBadge" class="badge b-idle">RUNNER IDLE</span>
     <a class="logout" href="/logout">Logout</a>
@@ -522,7 +587,40 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div class="card">
-  <h2>2. Generate Accounts (MIDX OB56 Auto-Save) <span style="font-size:11px;color:#facc15" id="genInfo">Idle · 0/0</span></h2>
+  <h2>2. Proxy Rotation (Anti-429 Fix) <span style="font-size:11px;color:#22d3ee" id="pxInfo">OFF · 0 total</span></h2>
+  <div class="row">
+    <div>
+      <label>Proxy Rotation</label>
+      <select id="pxEnabled">
+        <option value="1">ON (Use Proxies)</option>
+        <option value="0" selected>OFF (Direct Railway IP)</option>
+      </select>
+    </div>
+    <div>
+      <label>Proxy Scope</label>
+      <select id="pxScope">
+        <option value="oauth_only" selected>OAuth Only (Fastest — Fixes 429)</option>
+        <option value="all_login">All Login HTTP (OAuth + MajorLogin + GetLogin)</option>
+      </select>
+    </div>
+    <div>
+      <label>Upload Proxy TXT File (Optional)</label>
+      <input id="pxFile" type="file" accept=".txt">
+    </div>
+  </div>
+  <label>Paste Proxies (1 per line: ip:port · ip:port:user:pass · http://user:pass@ip:port · socks5://ip:port)</label>
+  <textarea id="pxText" rows="4" placeholder="http://user:pass@1.2.3.4:8080&#10;socks5://user:pass@5.6.7.8:1080&#10;9.10.11.12:3128"></textarea>
+  <div class="hint">Har account alag proxy IP se OAuth login karega. Agar kisi ek proxy par 429 aaye to woh 60s cooldown mein chala jayega aur baaki proxies bina ruke login karte rahenge.</div>
+  <div class="btns">
+    <button class="btn-blue" onclick="saveProxies()">💾 SAVE PROXIES</button>
+    <button class="btn-purple" id="btnTestPx" onclick="testProxies()">⚡ TEST & KEEP WORKING</button>
+    <button class="btn-danger" onclick="clearProxies()">🗑 CLEAR PROXIES</button>
+  </div>
+  <div id="pxTestBox" class="logs logs-sm" style="display:none"></div>
+</div>
+
+<div class="card">
+  <h2>3. Generate Accounts (MIDX OB56 Auto-Save) <span style="font-size:11px;color:#facc15" id="genInfo">Idle · 0/0</span></h2>
   <div class="row">
     <div><label>Count (1 – 5000)</label><input id="genCount" type="number" value="10" min="1" max="5000"></div>
     <div>
@@ -565,7 +663,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div class="card">
-  <h2>3. Add / Replace Accounts (1,000 – 10,000+ supported)</h2>
+  <h2>4. Add / Replace Accounts (1,000 – 10,000+ supported)</h2>
   <label>Upload JSON or TXT file</label>
   <input id="accFile" type="file" accept=".json,.txt">
   <label>Or Paste Accounts (JSON or uid:password per line)</label>
@@ -587,7 +685,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div class="card">
-  <h2>4. Manage Accounts <span style="font-size:11px;color:#94a3b8" id="accInfo"></span></h2>
+  <h2>5. Manage Accounts <span style="font-size:11px;color:#94a3b8" id="accInfo"></span></h2>
   <div class="btns" style="margin-top:0">
     <button class="btn-danger" onclick="deleteFailedAccounts()">🗑 DELETE REJECTED / FAILED ACCOUNTS</button>
   </div>
@@ -600,12 +698,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div class="card">
-  <h2>5. Live Logs <span style="font-size:11px;color:#94a3b8" id="runInfo">Auto-refresh 1s</span></h2>
+  <h2>6. Live Logs <span style="font-size:11px;color:#94a3b8" id="runInfo">Auto-refresh 1s</span></h2>
   <div id="logsBox" class="logs">Waiting for logs...</div>
 </div>
 
 <div class="card">
-  <h2>6. Recent Run History</h2>
+  <h2>7. Recent Run History</h2>
   <div style="overflow-x:auto">
     <table>
       <thead><tr><th>ID</th><th>Map</th><th>Status</th><th>Joined</th><th>Points</th><th>Started</th></tr></thead>
@@ -615,12 +713,89 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </div>
 
 <script>
+let pxLoadedOnce = false;
+
 function showToast(msg, ok=true){
   const t=document.getElementById('toast');
   t.textContent=msg;
   t.className='toast '+(ok?'t-ok':'t-err');
   t.style.display='block';
   setTimeout(()=>{t.style.display='none'},5000);
+}
+
+function esc(s){
+  return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+async function loadProxiesUI(){
+  try{
+    const r=await fetch('/api/proxies');
+    if(!r.ok) return;
+    const j=await r.json();
+    if(!j.ok) return;
+    document.getElementById('pxEnabled').value=j.stats.enabled?'1':'0';
+    document.getElementById('pxScope').value=j.stats.scope||'oauth_only';
+    document.getElementById('pxText').value=(j.proxies||[]).join('\n');
+    pxLoadedOnce=true;
+  }catch(e){}
+}
+
+async function saveProxies(){
+  const fd=new FormData();
+  const f=document.getElementById('pxFile').files[0];
+  fd.append('enabled', document.getElementById('pxEnabled').value);
+  fd.append('scope', document.getElementById('pxScope').value);
+  if(f) fd.append('file', f);
+  else fd.append('text', document.getElementById('pxText').value);
+  const r=await fetch('/api/proxies/save',{method:'POST',body:fd});
+  const j=await r.json();
+  showToast(j.message||j.error, j.ok);
+  if(j.ok){
+    document.getElementById('pxFile').value='';
+    await loadProxiesUI();
+  }
+  refresh();
+}
+
+async function testProxies(){
+  const btn=document.getElementById('btnTestPx');
+  btn.disabled=true;
+  btn.textContent='⏳ TESTING PROXIES...';
+  try{
+    const r=await fetch('/api/proxies/test',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({keep_working:true})
+    });
+    const j=await r.json();
+    showToast(j.message||j.error, j.ok);
+    const box=document.getElementById('pxTestBox');
+    if(j.details && j.details.length){
+      box.style.display='block';
+      box.innerHTML=j.details.map(x=>{
+        const cls=x.ok?'l-ok':'l-err';
+        return `<div class="${cls}">[${x.ok?'ALIVE':'DEAD'}] ${esc(x.proxy)} · ${x.ms}ms · ${esc(x.info)}</div>`;
+      }).join('');
+    }
+    await loadProxiesUI();
+    refresh();
+  }catch(e){
+    showToast('Proxy test request failed.', false);
+  }finally{
+    btn.disabled=false;
+    btn.textContent='⚡ TEST & KEEP WORKING';
+  }
+}
+
+async function clearProxies(){
+  if(!confirm('Clear ALL saved proxies and switch to Direct IP?')) return;
+  const r=await fetch('/api/proxies/clear',{method:'POST'});
+  const j=await r.json();
+  showToast(j.message||j.error, j.ok);
+  document.getElementById('pxText').value='';
+  document.getElementById('pxEnabled').value='0';
+  document.getElementById('pxTestBox').style.display='none';
+  refresh();
 }
 
 async function startSession(){
@@ -704,10 +879,6 @@ async function deleteFailedAccounts(){
   refresh();
 }
 
-function esc(s){
-  return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-}
-
 async function refresh(){
   try{
     const [sr, ar]=await Promise.all([fetch('/api/status'), fetch('/api/accounts')]);
@@ -722,6 +893,15 @@ async function refresh(){
     const b=document.getElementById('runBadge');
     b.textContent=d.running?'RUNNER LIVE':'RUNNER IDLE';
     b.className='badge '+(d.running?'b-run':'b-idle');
+
+    if(d.proxies){
+      const px=d.proxies;
+      const pb=document.getElementById('pxBadge');
+      pb.textContent=px.enabled?`PROXIES ${px.ready}/${px.total}`:'PROXIES OFF';
+      pb.className='badge '+(px.enabled?'b-px':'b-idle');
+      document.getElementById('pxInfo').textContent=
+        (px.enabled?'ON':'OFF')+` · ${px.ready}/${px.total} ready · ${px.cooling_429} 429-wait · ${px.cooling_dead} failed`;
+    }
 
     if(d.generator){
       const g=d.generator;
@@ -770,6 +950,7 @@ async function refresh(){
     }
   }catch(e){}
 }
+loadProxiesUI();
 refresh();
 setInterval(refresh, 1200);
 </script>
@@ -829,6 +1010,7 @@ def api_status():
         "running": manager.is_running(OWNER_ID),
         "likes": manager.activity_counts(OWNER_ID).get("likes", 0),
         "generator": gen_manager.snapshot(),
+        "proxies": PROXY_POOL.snapshot(),
         "counts": {
             "total": c["total"] or 0,
             "idle": c["idle"] or 0,
@@ -842,6 +1024,96 @@ def api_status():
         ],
         "history": [dict(r) for r in hist],
     })
+
+
+@app.route("/api/proxies", methods=["GET"])
+@login_required
+def api_proxies_get():
+    return jsonify({
+        "ok": True,
+        "stats": PROXY_POOL.snapshot(),
+        "proxies": PROXY_POOL.raw_list(),
+    })
+
+
+@app.route("/api/proxies/save", methods=["POST"])
+@login_required
+def api_proxies_save():
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        raw = str(data.get("text") or "")
+        enabled = str(data.get("enabled", "1")).strip().lower() in ("1", "true", "yes", "on")
+        scope = str(data.get("scope") or "oauth_only").strip().lower()
+    else:
+        enabled = str(request.form.get("enabled", "1")).strip().lower() in ("1", "true", "yes", "on")
+        scope = str(request.form.get("scope") or "oauth_only").strip().lower()
+        if "file" in request.files and request.files["file"].filename:
+            raw = request.files["file"].read().decode("utf-8-sig", errors="ignore")
+        else:
+            raw = request.form.get("text") or ""
+
+    if scope not in ("oauth_only", "all_login"):
+        scope = "oauth_only"
+
+    proxies = parse_proxy_text(raw)
+    if enabled and not proxies:
+        return jsonify({"ok": False, "error": "Please paste at least 1 valid proxy before turning Proxy Rotation ON."}), 400
+
+    PROXY_POOL.configure(proxies, enabled=enabled, scope=scope)
+    with _db() as db:
+        _set_setting(db, "proxy_list", "\n".join(proxies))
+        _set_setting(db, "proxy_enabled", "1" if (enabled and proxies) else "0")
+        _set_setting(db, "proxy_scope", scope)
+        _set_setting(db, "proxy_configured", "1")
+        db.commit()
+
+    state_txt = f"ON ({len(proxies)} proxies, {scope})" if (enabled and proxies) else f"OFF ({len(proxies)} saved)"
+    _log_db("info", f"Proxy settings updated: {state_txt}")
+    return jsonify({"ok": True, "message": f"Proxies saved — {state_txt}", "stats": PROXY_POOL.snapshot()})
+
+
+@app.route("/api/proxies/test", methods=["POST"])
+@login_required
+def api_proxies_test():
+    data = request.get_json(silent=True) or {}
+    keep_working = bool(data.get("keep_working", True))
+    current = PROXY_POOL.raw_list()
+    if not current:
+        return jsonify({"ok": False, "error": "No proxies saved to test. Paste and Save proxies first."}), 400
+
+    working, details = test_proxies_batch(current, timeout=8.0, max_workers=16)
+    snap = PROXY_POOL.snapshot()
+    if keep_working:
+        new_enabled = snap["enabled"] and bool(working)
+        PROXY_POOL.configure(working, enabled=new_enabled, scope=snap["scope"])
+        with _db() as db:
+            _set_setting(db, "proxy_list", "\n".join(working))
+            _set_setting(db, "proxy_enabled", "1" if new_enabled else "0")
+            _set_setting(db, "proxy_configured", "1")
+            db.commit()
+
+    _log_db("info", f"Proxy test finished: {len(working)}/{len(current)} working (dead removed={keep_working})")
+    return jsonify({
+        "ok": True,
+        "message": f"Proxy test done: {len(working)}/{len(current)} working!" + (" Dead proxies removed." if keep_working else ""),
+        "working_count": len(working),
+        "total_tested": len(current),
+        "details": details[:100],
+        "stats": PROXY_POOL.snapshot(),
+    })
+
+
+@app.route("/api/proxies/clear", methods=["POST"])
+@login_required
+def api_proxies_clear():
+    PROXY_POOL.clear()
+    with _db() as db:
+        _set_setting(db, "proxy_list", "")
+        _set_setting(db, "proxy_enabled", "0")
+        _set_setting(db, "proxy_configured", "1")
+        db.commit()
+    _log_db("info", "All proxies cleared (using direct Railway IP).")
+    return jsonify({"ok": True, "message": "All proxies cleared. Switched to Direct IP."})
 
 
 @app.route("/api/generate/start", methods=["POST"])
@@ -927,7 +1199,9 @@ def api_start():
             concurrency=concurrency,
             like_api_url=os.environ.get("LIKE_API_URL", "https://clientbp.freefireind.in/SendWorkshopLike").strip(),
         )
-        return jsonify({"ok": True, "message": f"Run #{run_id} started with {len(accounts)} accounts!"})
+        px = PROXY_POOL.snapshot()
+        px_msg = f" (Proxies ON: {px['total']})" if px["enabled"] else " (Direct IP)"
+        return jsonify({"ok": True, "message": f"Run #{run_id} started with {len(accounts)} accounts{px_msg}!"})
     except Exception as exc:
         with _db() as db:
             db.execute("UPDATE match_runs SET status='failed',stopped_at=?,error=? WHERE id=?", (_now(), str(exc), run_id))
@@ -967,7 +1241,7 @@ def api_accounts_import():
             "INSERT OR REPLACE INTO bot_accounts(user_id,uid,password,status,created_at,updated_at) VALUES(?,?,?,'idle',?,?)",
             [(OWNER_ID, u, p, stamp, stamp) for u, p in accounts],
         )
-        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('accounts_seeded','1')")
+        _set_setting(db, "accounts_seeded", "1")
         db.commit()
         total = db.execute("SELECT COUNT(*) FROM bot_accounts WHERE user_id=?", (OWNER_ID,)).fetchone()[0]
     action = "Replaced with" if mode == "replace" else "Added"
@@ -1001,7 +1275,7 @@ def api_accounts_clear():
     with _db() as db:
         db.execute("DELETE FROM bot_accounts WHERE user_id=?", (OWNER_ID,))
         # Keep the seed flag set so old seed accounts never come back on restart.
-        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('accounts_seeded','1')")
+        _set_setting(db, "accounts_seeded", "1")
         db.commit()
     return jsonify({"ok": True, "message": "All accounts deleted."})
 
@@ -1043,7 +1317,7 @@ def api_accounts_delete(account_id: int):
         if not row:
             return jsonify({"ok": False, "error": "Account not found."}), 404
         db.execute("DELETE FROM bot_accounts WHERE id=? AND user_id=?", (account_id, OWNER_ID))
-        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('accounts_seeded','1')")
+        _set_setting(db, "accounts_seeded", "1")
         db.commit()
         total = db.execute("SELECT COUNT(*) FROM bot_accounts WHERE user_id=?", (OWNER_ID,)).fetchone()[0]
     return jsonify({"ok": True, "message": f"Account {row['uid']} deleted. Total now: {total}"})
@@ -1060,7 +1334,7 @@ def api_accounts_delete_failed():
             (OWNER_ID,),
         )
         deleted = cur.rowcount or 0
-        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('accounts_seeded','1')")
+        _set_setting(db, "accounts_seeded", "1")
         db.commit()
         total = db.execute("SELECT COUNT(*) FROM bot_accounts WHERE user_id=?", (OWNER_ID,)).fetchone()[0]
     if deleted == 0:
