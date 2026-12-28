@@ -62,8 +62,8 @@ def setup_db_and_accounts():
         else:
             user_id = row["id"]
 
-        rows = db.execute("SELECT * FROM bot_accounts WHERE user_id=? ORDER BY id", (user_id,)).fetchall()
-        if not rows:
+        seeded = db.execute("SELECT value FROM settings WHERE key='accounts_seeded'").fetchone()
+        if not seeded:
             acc_file = ROOT / "accounts_500.json"
             if acc_file.exists():
                 data = json.loads(acc_file.read_text(encoding="utf-8-sig"))
@@ -74,12 +74,15 @@ def setup_db_and_accounts():
                     p = str(item.get("password") or "").strip()
                     if u and p:
                         unique[u] = (user_id, u, p, stamp, stamp)
-                db.executemany(
-                    "INSERT OR IGNORE INTO bot_accounts(user_id,uid,password,status,created_at,updated_at) VALUES(?,?,?,'idle',?,?)",
-                    list(unique.values()),
-                )
-                db.commit()
-                rows = db.execute("SELECT * FROM bot_accounts WHERE user_id=? ORDER BY id", (user_id,)).fetchall()
+                if unique:
+                    db.execute("DELETE FROM bot_accounts WHERE user_id=?", (user_id,))
+                    db.executemany(
+                        "INSERT OR IGNORE INTO bot_accounts(user_id,uid,password,status,created_at,updated_at) VALUES(?,?,?,'idle',?,?)",
+                        list(unique.values()),
+                    )
+                    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('accounts_seeded','1')")
+                    db.commit()
+        rows = db.execute("SELECT * FROM bot_accounts WHERE user_id=? ORDER BY id", (user_id,)).fetchall()
         return user_id, [dict(r) for r in rows]
 
 
