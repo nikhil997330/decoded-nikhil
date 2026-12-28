@@ -44,7 +44,12 @@ from protocol import (  # noqa: E402
 )
 from resilience import LOGIN_CIRCUIT  # noqa: E402
 
-DB_PATH = Path(os.environ.get("JNL_DATA_DIR", str(BASE_DIR / "instance"))).expanduser() / "jnlnalso.db"
+# Keep the runner on the same database as the web app (webapp/instance).
+# Older builds used <root>/instance, which does not exist in the container;
+# the SQLite writer thread then died with "unable to open database file"
+# and no live logs or status updates reached the dashboard.
+DB_DIR = Path(os.environ.get("JNL_DATA_DIR") or (BASE_DIR / "webapp" / "instance")).expanduser()
+DB_PATH = DB_DIR / "jnlnalso.db"
 MAX_ACCOUNTS = 5000
 # Never auto-ban an uploaded ID. A temporary Garena block must not remove an
 # account from every future session. Dead IDs are skipped only for the current
@@ -92,9 +97,13 @@ def _now() -> str:
 
 
 def _open_db() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 30000")
+    # WAL lets the dashboard read logs/status while the writer is committing.
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 
 
@@ -107,6 +116,12 @@ class LoginFailed(Exception):
         super().__init__(message)
         low = message.lower()
         self.ban_worthy = ("jwt" in low) or ("major" in low)
+        # Garena explicitly rejected this ID (banned / anti-cheat / modifier
+        # flag). Retrying five times only delays the session; skip it for this
+        # run and show the exact reason in Live Logs.
+        self.permanent = any(word in low for word in (
+            "protection bypass", "modifiers", "account banned", "banned",
+            "suspended", "frozen", "terminated", "restricted"))
 
 
 class RateLimited(LoginFailed):
@@ -322,8 +337,15 @@ class Runner:
         if uid:
             message = f"[{uid}] {message}"
         message = message[:900]
+        stamp = _now()
+        # Mirror every line to stdout so Railway Deploy Logs show the same
+        # messages as the dashboard Live Logs panel.
+        try:
+            print(f"[{stamp}] [{(level or 'info').upper()}] {message}", flush=True)
+        except Exception:
+            pass
         if self._writer_alive():
-            self._enqueue(("log", level, message, _now()))
+            self._enqueue(("log", level, message, stamp))
             return
         with self._lock:
             try:
@@ -331,7 +353,7 @@ class Runner:
                 conn.execute(
                     "INSERT INTO bot_logs (user_id, job_id, level, message, created_at)"
                     " VALUES (?, ?, ?, ?, ?)",
-                    (self.user_id, self.job_id, level, message, _now()))
+                    (self.user_id, self.job_id, level, message, stamp))
                 conn.commit()
                 self._log_count += 1
                 if self._log_count % 200 == 0:
@@ -390,9 +412,21 @@ class Runner:
             self._writer_thread = None
 
     def _writer_loop(self):
-        conn = _open_db()
+        conn = None
         logs_written = 0
         try:
+            # Open with retries: a transient disk/SQLite error must never kill
+            # the only thread that publishes live logs and account status.
+            while conn is None:
+                try:
+                    conn = _open_db()
+                except sqlite3.Error as exc:
+                    print(f"[DB] writer open failed ({DB_PATH}): {exc}; retrying",
+                          flush=True)
+                    if self._writer_stop.is_set():
+                        return
+                    time.sleep(0.5)
+            print(f"[DB] writer ready: {DB_PATH}", flush=True)
             while True:
                 try:
                     item = self._write_queue.get(timeout=0.25)
@@ -408,8 +442,9 @@ class Runner:
                         break
                 try:
                     logs_written += self._flush_batch(conn, batch)
-                except Exception:
+                except Exception as exc:
                     # A writer bug must never silently kill the DB thread.
+                    print(f"[DB] writer batch failed: {exc}", flush=True)
                     try:
                         conn.rollback()
                     except Exception:
@@ -426,10 +461,11 @@ class Runner:
                     except sqlite3.Error:
                         pass
         finally:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
 
     def _flush_batch(self, conn, batch) -> int:
         logs = []
@@ -669,6 +705,11 @@ class Runner:
                     self._set_account(acc["id"], status="offline",
                                       fail_streak=streak,
                                       last_error=str(exc))
+                    if getattr(exc, "permanent", False):
+                        self.log("error",
+                                 f"Login rejected (skipped this session): {exc}",
+                                 uid)
+                        return
                     if fail_count <= 3 or fail_count % 5 == 0:
                         self.log("warn",
                                  f"Login failed ({fail_count}/{max_fails}): {exc}",

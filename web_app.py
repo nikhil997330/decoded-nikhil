@@ -56,10 +56,13 @@ def _now() -> str:
 
 def _db() -> sqlite3.Connection:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(DB_PATH, timeout=30)
+    c = sqlite3.connect(DB_PATH, timeout=15)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
-    c.execute("PRAGMA busy_timeout=30000")
+    c.execute("PRAGMA busy_timeout=15000")
+    # WAL keeps /api/status reads fast while the runner writes logs/status.
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA synchronous=NORMAL")
     return c
 
 
@@ -296,7 +299,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div class="card">
-  <h2>3. Live Logs <span style="font-size:11px;color:#94a3b8" id="runInfo">Auto-refresh 2s</span></h2>
+  <h2>3. Live Logs <span style="font-size:11px;color:#94a3b8" id="runInfo">Auto-refresh 1s</span></h2>
   <div id="logsBox" class="logs">Waiting for logs...</div>
 </div>
 
@@ -392,7 +395,7 @@ async function refresh(){
   }catch(e){}
 }
 refresh();
-setInterval(refresh, 2500);
+setInterval(refresh, 1000);
 </script>
 </body>
 </html>"""
@@ -517,7 +520,8 @@ def api_start():
 @login_required
 def api_stop():
     if manager.is_running(OWNER_ID):
-        manager.stop(OWNER_ID, wait=4)
+        # Do not block the HTTP response while tasks/writer wind down.
+        manager.stop(OWNER_ID, wait=0.25)
         return jsonify({"ok": True, "message": "Session stopped."})
     return jsonify({"ok": True, "message": "No active session running."})
 

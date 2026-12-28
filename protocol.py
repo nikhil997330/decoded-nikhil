@@ -24,6 +24,18 @@ TLS_VERIFY = (os.environ.get("JNL_TLS_VERIFY", "1").strip().lower()
               not in ("0", "false", "no", "off"))
 
 
+def _env_timeout(name: str, default: float) -> float:
+    try:
+        return max(1.0, float(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+OAUTH_TIMEOUT = _env_timeout("JNL_OAUTH_TIMEOUT", 20)
+MAJOR_TIMEOUT = _env_timeout("JNL_MAJOR_TIMEOUT", 30)
+GETLOGIN_TIMEOUT = _env_timeout("JNL_GETLOGIN_TIMEOUT", 20)
+
+
 # ═══════════════════════════════════════════════════════════════════════
 #  Logging (colour coded)
 # ═══════════════════════════════════════════════════════════════════════
@@ -678,19 +690,27 @@ async def resolve_host(h):
 #  Login chain
 # ═══════════════════════════════════════════════════════════════════════
 def _oauth(uid, pwd):
-    r = _request("POST", OAUTH_URL, headers={
-        "User-Agent": "GarenaMSDK/4.0.19P9(SM-M526B ;Android 13;en;IN;)",
-        "Content-Type": "application/x-www-form-urlencoded",
-    }, data={
-        "uid": uid, "password": pwd, "response_type": "token",
-        "client_type": "2", "client_secret": CLIENT_SECRET, "client_id": APP_ID,
-    }, timeout=20, verify=TLS_VERIFY)
+    try:
+        r = _request("POST", OAUTH_URL, headers={
+            "User-Agent": "GarenaMSDK/4.0.19P9(SM-M526B ;Android 13;en;IN;)",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }, data={
+            "uid": uid, "password": pwd, "response_type": "token",
+            "client_type": "2", "client_secret": CLIENT_SECRET, "client_id": APP_ID,
+        }, timeout=OAUTH_TIMEOUT, verify=TLS_VERIFY)
+    except requests.RequestException as exc:
+        raise RuntimeError(f"OAuth request failed: {type(exc).__name__}: {exc}") from exc
     if r.status_code != 200:
         raise RuntimeError(f"OAuth HTTP {r.status_code}: {r.text[:200]}")
-    j = r.json()
+    try:
+        j = r.json()
+    except ValueError as exc:
+        raise RuntimeError(f"OAuth returned non-JSON body: {r.text[:200]}") from exc
     oid, at = j.get("open_id"), j.get("access_token")
     if not oid or not at:
-        raise RuntimeError(f"OAuth missing: {j}")
+        raise RuntimeError(
+            "OAuth response missing open_id/access_token (keys="
+            f"{sorted(j)[:8]})")
     return oid, at
 
 # 680-byte device blob (field 108) captured verbatim from the latest client
@@ -736,6 +756,36 @@ def _build_major(open_id, at, platform="4", region=REGION):
         107: "1.1686d744a88f55b9",
     })
 
+def _major_error_reason(raw) -> str:
+    """Extract Garena's rejection text from a MajorLogin error response.
+
+    A rejected account gets HTTP 200 with a small protobuf body (for example
+    field 13.4 = "Modifiers" or "Protection Bypass") and no JWT. Return that
+    text so the Live Logs panel shows the real reason instead of a generic
+    JWT-missing error.
+    """
+    for off in (0, 64, 48, 32, 16, 8, 4):
+        if len(raw) <= off:
+            continue
+        root = parse_proto(raw[off:])
+        if not isinstance(root, dict):
+            continue
+        for field in (13, 5, 2, 3):
+            val = _first(root, field)
+            if isinstance(val, dict):
+                msg = _first(val, 4) or _first(val, 2) or _first(val, 5)
+                if isinstance(msg, bytes):
+                    msg = msg.decode("utf-8", "ignore")
+                if isinstance(msg, str) and msg.strip():
+                    return msg.strip()[:140]
+    low = raw.decode("latin1", "ignore").lower()
+    for word in ("protection bypass", "modifiers", "account banned",
+                 "suspended", "frozen", "terminated", "restricted"):
+        if word in low:
+            return word.title()
+    return ""
+
+
 def _extract_major(raw):
     for off in (0, 64):
         if len(raw) <= off: continue
@@ -758,28 +808,37 @@ def _extract_major(raw):
         acc = to_int(_first(root, 1), 0)
         kts = to_int(_first(root, 21), int(time.time()))
         return jwt, key, iv, acc, kts
-    raise RuntimeError("JWT/keys not found in MajorLogin")
+    reason = _major_error_reason(raw)
+    if reason:
+        raise RuntimeError(f"MajorLogin rejected account: {reason}")
+    raise RuntimeError(
+        f"JWT/keys not found in MajorLogin (body {len(raw)} bytes)")
 
 def _major_login(open_id, at):
     body = aes_enc(_build_major(open_id, at, "4"))
-    r = _request("POST", MAJOR_LOGIN_URL, data=body, headers={
-        "Host": "loginbp.ppmainecoonghj.com",
-        "User-Agent": "UnityPlayer/2022.3.47f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-        "Accept": "*/*", "X-GA-SV": str(int(time.time())),
-        "Authorization": "Bearer ", "X-GA": "v1 1",
-        "ReleaseVersion": RELEASE_VERSION,
-        "Content-Type": "application/x-www-form-urlencoded",
-        "X-Unity-Version": "2022.3.47f1",
-        "Content-Length": str(len(body)),
-    }, timeout=30, verify=TLS_VERIFY)
+    try:
+        r = _request("POST", MAJOR_LOGIN_URL, data=body, headers={
+            "Host": "loginbp.ppmainecoonghj.com",
+            "User-Agent": "UnityPlayer/2022.3.47f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            "Accept": "*/*", "X-GA-SV": str(int(time.time())),
+            "Authorization": "Bearer ", "X-GA": "v1 1",
+            "ReleaseVersion": RELEASE_VERSION,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Unity-Version": "2022.3.47f1",
+            "Content-Length": str(len(body)),
+        }, timeout=MAJOR_TIMEOUT, verify=TLS_VERIFY)
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"MajorLogin request failed: {type(exc).__name__}: {exc}") from exc
     if r.status_code != 200:
-        raise RuntimeError(f"MajorLogin HTTP {r.status_code}")
+        raise RuntimeError(
+            f"MajorLogin HTTP {r.status_code}: {r.text[:200]}")
     return _extract_major(r.content)
 
 def _get_login_data(jwt, open_id, at):
     body = aes_enc(_serialize({
         3: time.strftime("%Y-%m-%d %H:%M:%S"),
-        4: "free fire", 5: 1, 7: "1.135.3",
+        4: "free fire", 5: 1, 7: CLIENT_VERSION,
         8: "Android OS 10 / API-29 (QKQ1.190828.002/V12.0.3.0.QFBCNXM)",
         9: "Handheld",
         10: "Singtel", 11: "WIFI", 12: 1280, 13: 720, 14: "320",
@@ -805,18 +864,23 @@ def _get_login_data(jwt, open_id, at):
         107: "1.caeafc5795425ebd",
         108: _DEVICE_BLOB,
     }))
-    r = _request("POST", f"https://{GETLOGIN_HOST}/GetLoginData", data=body, headers={
-        "Host": GETLOGIN_HOST,
-        "User-Agent": "UnityPlayer/2022.3.47f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-        "Accept": "*/*", "X-GA-SV": str(int(time.time())),
-        "Authorization": f"Bearer {jwt}", "X-GA": "v1 1",
-        "ReleaseVersion": RELEASE_VERSION,
-        "Content-Type": "application/x-www-form-urlencoded",
-        "X-Unity-Version": "2022.3.47f1",
-        "Content-Length": str(len(body)),
-    }, timeout=20, verify=TLS_VERIFY)
+    try:
+        r = _request("POST", f"https://{GETLOGIN_HOST}/GetLoginData", data=body, headers={
+            "Host": GETLOGIN_HOST,
+            "User-Agent": "UnityPlayer/2022.3.47f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            "Accept": "*/*", "X-GA-SV": str(int(time.time())),
+            "Authorization": f"Bearer {jwt}", "X-GA": "v1 1",
+            "ReleaseVersion": RELEASE_VERSION,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Unity-Version": "2022.3.47f1",
+            "Content-Length": str(len(body)),
+        }, timeout=GETLOGIN_TIMEOUT, verify=TLS_VERIFY)
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"GetLoginData request failed: {type(exc).__name__}: {exc}") from exc
     if r.status_code != 200:
-        raise RuntimeError(f"GetLoginData HTTP {r.status_code}")
+        raise RuntimeError(
+            f"GetLoginData HTTP {r.status_code}: {r.text[:200]}")
     raw = r.content
     for off in (0, 64):
         if len(raw) <= off: continue
@@ -829,7 +893,8 @@ def _get_login_data(jwt, open_id, at):
             return {"online": online,
                     "region": to_str(_first(root, 3), REGION).upper(),
                     "nickname": to_str(_first(root, 4), "")}
-    raise RuntimeError("no online_ip_port in GetLoginData")
+    raise RuntimeError(
+        f"no online_ip_port in GetLoginData (body {len(raw)} bytes)")
 
 def login(uid, pwd):
     oid, at = _oauth(uid, pwd)
