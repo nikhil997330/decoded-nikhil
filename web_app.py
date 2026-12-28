@@ -66,6 +66,39 @@ def _db() -> sqlite3.Connection:
     return c
 
 
+FAILED_ERROR_SQL = (
+    "(status IN ('offline','banned')"
+    " OR LOWER(COALESCE(last_error,'')) LIKE '%reject%'"
+    " OR LOWER(COALESCE(last_error,'')) LIKE '%ban%'"
+    " OR LOWER(COALESCE(last_error,'')) LIKE '%suspend%')"
+)
+
+
+def seed_accounts(db: sqlite3.Connection, user_id: int) -> int:
+    """Replace saved accounts with the seed file once (accounts_seeded flag)."""
+    acc_file = ROOT / "accounts_500.json"
+    if not acc_file.exists():
+        return 0
+    data = json.loads(acc_file.read_text(encoding="utf-8-sig"))
+    stamp = _now()
+    unique = {}
+    for item in data:
+        u = str(item.get("uid") or "").strip()
+        p = str(item.get("password") or "").strip()
+        if u and p:
+            unique[u] = (user_id, u, p, stamp, stamp)
+    if not unique:
+        return 0
+    db.execute("DELETE FROM bot_accounts WHERE user_id=?", (user_id,))
+    db.executemany(
+        "INSERT OR IGNORE INTO bot_accounts(user_id,uid,password,status,created_at,updated_at) VALUES(?,?,?,'idle',?,?)",
+        list(unique.values()),
+    )
+    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('accounts_seeded','1')")
+    db.commit()
+    return len(unique)
+
+
 def init_db() -> int:
     with _db() as db:
         schema.ensure_schema(db, stamp=_now())
@@ -82,26 +115,13 @@ def init_db() -> int:
         else:
             user_id = row["id"]
 
-        cnt = db.execute("SELECT COUNT(*) FROM bot_accounts WHERE user_id=?", (user_id,)).fetchone()[0]
-        if cnt == 0:
-            acc_file = ROOT / "accounts_500.json"
-            if acc_file.exists():
-                try:
-                    data = json.loads(acc_file.read_text(encoding="utf-8-sig"))
-                    stamp = _now()
-                    unique = {}
-                    for item in data:
-                        u = str(item.get("uid") or "").strip()
-                        p = str(item.get("password") or "").strip()
-                        if u and p:
-                            unique[u] = (user_id, u, p, stamp, stamp)
-                    db.executemany(
-                        "INSERT OR IGNORE INTO bot_accounts(user_id,uid,password,status,created_at,updated_at) VALUES(?,?,?,'idle',?,?)",
-                        list(unique.values()),
-                    )
-                    db.commit()
-                except Exception:
-                    pass
+        seeded = db.execute("SELECT value FROM settings WHERE key='accounts_seeded'").fetchone()
+        if not seeded:
+            try:
+                seed_accounts(db, user_id)
+            except Exception as exc:
+                db.rollback()
+                print(f"[seed] failed: {exc}", flush=True)
         return user_id
 
 
@@ -240,6 +260,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   table{width:100%;border-collapse:collapse;font-size:12px}
   th,td{padding:8px 6px;border-bottom:1px solid #1e293b;text-align:left}
   th{color:#94a3b8}
+  .btn-sm{padding:5px 10px;font-size:11px;border-radius:8px;background:#7f1d1d;color:#fecaca}
+  .st-idle{color:#94a3b8}.st-online{color:#4ade80}.st-offline{color:#f87171}.st-banned{color:#f472b6}
+  .acc-wrap{max-height:320px;overflow-y:auto;overflow-x:auto}
+  .muted{color:#64748b}
 </style>
 </head>
 <body>
@@ -299,12 +323,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div class="card">
-  <h2>3. Live Logs <span style="font-size:11px;color:#94a3b8" id="runInfo">Auto-refresh 1s</span></h2>
+  <h2>3. Manage Accounts <span style="font-size:11px;color:#94a3b8" id="accInfo"></span></h2>
+  <div class="btns" style="margin-top:0">
+    <button class="btn-danger" onclick="deleteFailedAccounts()">🗑 DELETE REJECTED / FAILED ACCOUNTS</button>
+  </div>
+  <div class="acc-wrap" style="margin-top:12px">
+    <table>
+      <thead><tr><th>ID</th><th>UID</th><th>Status</th><th>Last Error</th><th>Joined</th><th>Action</th></tr></thead>
+      <tbody id="accBody"></tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h2>4. Live Logs <span style="font-size:11px;color:#94a3b8" id="runInfo">Auto-refresh 1s</span></h2>
   <div id="logsBox" class="logs">Waiting for logs...</div>
 </div>
 
 <div class="card">
-  <h2>4. Recent Run History</h2>
+  <h2>5. Recent Run History</h2>
   <div style="overflow-x:auto">
     <table>
       <thead><tr><th>ID</th><th>Map</th><th>Status</th><th>Joined</th><th>Points</th><th>Started</th></tr></thead>
@@ -366,11 +403,31 @@ async function clearAccounts(){
   refresh();
 }
 
+async function deleteAccount(id, uid){
+  if(!confirm('Delete account '+uid+'?')) return;
+  const r=await fetch('/api/accounts/delete/'+id,{method:'POST'});
+  const j=await r.json();
+  showToast(j.message||j.error, j.ok);
+  refresh();
+}
+
+async function deleteFailedAccounts(){
+  if(!confirm('Delete all offline / rejected / failed accounts?')) return;
+  const r=await fetch('/api/accounts/delete-failed',{method:'POST'});
+  const j=await r.json();
+  showToast(j.message||j.error, j.ok);
+  refresh();
+}
+
+function esc(s){
+  return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
 async function refresh(){
   try{
-    const r=await fetch('/api/status');
-    if(r.status===401){ window.location='/login'; return; }
-    const d=await r.json();
+    const [sr, ar]=await Promise.all([fetch('/api/status'), fetch('/api/accounts')]);
+    if(sr.status===401){ window.location='/login'; return; }
+    const d=await sr.json();
     document.getElementById('sTotal').textContent=d.counts.total;
     document.getElementById('sPlaying').textContent=d.counts.playing;
     document.getElementById('sJoined').textContent=d.latest ? (d.latest.joined+'/'+d.latest.total_bots) : '0';
@@ -392,6 +449,19 @@ async function refresh(){
     document.getElementById('histBody').innerHTML=d.history.map(h=>
       `<tr><td>#${h.id}</td><td>${h.map_code.slice(0,12)}...</td><td>${h.status}</td><td>${h.joined}/${h.total_bots}</td><td>${h.points}</td><td>${h.started_at}</td></tr>`
     ).join('');
+
+    if(ar.ok){
+      const a=await ar.json();
+      const list=a.accounts||[];
+      document.getElementById('accInfo').textContent=list.length+' saved · '+a.failed+' failed/rejected';
+      document.getElementById('accBody').innerHTML=list.map(x=>
+        `<tr><td>#${x.id}</td><td>${esc(x.uid)}</td>`+
+        `<td class="st-${esc(x.status)}">${esc(x.status)}</td>`+
+        `<td class="muted">${esc((x.last_error||'').slice(0,120))}</td>`+
+        `<td>${x.matches_joined||0}</td>`+
+        `<td><button class="btn-sm" onclick="deleteAccount(${x.id}, '${esc(x.uid)}')">Delete</button></td></tr>`
+      ).join('') || '<tr><td colspan="6" class="muted">No accounts saved.</td></tr>';
+    }
   }catch(e){}
 }
 refresh();
@@ -548,6 +618,7 @@ def api_accounts_import():
             "INSERT OR REPLACE INTO bot_accounts(user_id,uid,password,status,created_at,updated_at) VALUES(?,?,?,'idle',?,?)",
             [(OWNER_ID, u, p, stamp, stamp) for u, p in accounts],
         )
+        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('accounts_seeded','1')")
         db.commit()
         total = db.execute("SELECT COUNT(*) FROM bot_accounts WHERE user_id=?", (OWNER_ID,)).fetchone()[0]
     action = "Replaced with" if mode == "replace" else "Added"
@@ -561,8 +632,67 @@ def api_accounts_clear():
         return jsonify({"ok": False, "error": "Stop the running session before clearing accounts."}), 400
     with _db() as db:
         db.execute("DELETE FROM bot_accounts WHERE user_id=?", (OWNER_ID,))
+        # Keep the seed flag set so old seed accounts never come back on restart.
+        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('accounts_seeded','1')")
         db.commit()
     return jsonify({"ok": True, "message": "All accounts deleted."})
+
+
+@app.route("/api/accounts", methods=["GET"])
+@login_required
+def api_accounts_list():
+    with _db() as db:
+        rows = db.execute(
+            "SELECT id,uid,status,last_error,matches_joined,updated_at FROM bot_accounts WHERE user_id=? ORDER BY id LIMIT 1000",
+            (OWNER_ID,),
+        ).fetchall()
+        failed = db.execute(
+            f"SELECT COUNT(*) FROM bot_accounts WHERE user_id=? AND {FAILED_ERROR_SQL}",
+            (OWNER_ID,),
+        ).fetchone()[0]
+    return jsonify({
+        "ok": True,
+        "accounts": [dict(r) for r in rows],
+        "failed": failed or 0,
+    })
+
+
+@app.route("/api/accounts/delete/<int:account_id>", methods=["POST"])
+@login_required
+def api_accounts_delete(account_id: int):
+    if manager.is_running(OWNER_ID):
+        return jsonify({"ok": False, "error": "Stop the running session before deleting accounts."}), 400
+    with _db() as db:
+        row = db.execute(
+            "SELECT uid FROM bot_accounts WHERE id=? AND user_id=?",
+            (account_id, OWNER_ID),
+        ).fetchone()
+        if not row:
+            return jsonify({"ok": False, "error": "Account not found."}), 404
+        db.execute("DELETE FROM bot_accounts WHERE id=? AND user_id=?", (account_id, OWNER_ID))
+        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('accounts_seeded','1')")
+        db.commit()
+        total = db.execute("SELECT COUNT(*) FROM bot_accounts WHERE user_id=?", (OWNER_ID,)).fetchone()[0]
+    return jsonify({"ok": True, "message": f"Account {row['uid']} deleted. Total now: {total}"})
+
+
+@app.route("/api/accounts/delete-failed", methods=["POST"])
+@login_required
+def api_accounts_delete_failed():
+    if manager.is_running(OWNER_ID):
+        return jsonify({"ok": False, "error": "Stop the running session before deleting accounts."}), 400
+    with _db() as db:
+        cur = db.execute(
+            f"DELETE FROM bot_accounts WHERE user_id=? AND {FAILED_ERROR_SQL}",
+            (OWNER_ID,),
+        )
+        deleted = cur.rowcount or 0
+        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('accounts_seeded','1')")
+        db.commit()
+        total = db.execute("SELECT COUNT(*) FROM bot_accounts WHERE user_id=?", (OWNER_ID,)).fetchone()[0]
+    if deleted == 0:
+        return jsonify({"ok": True, "message": f"No rejected/failed accounts found. Total: {total}"})
+    return jsonify({"ok": True, "message": f"Deleted {deleted} rejected/failed account(s). Total now: {total}"})
 
 
 if __name__ == "__main__":
