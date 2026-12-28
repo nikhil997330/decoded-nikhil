@@ -368,6 +368,10 @@ def _wv(v):
         if not v: break
     return bytes(out)
 
+def _wstr(s):
+    b = s.encode("utf-8") if isinstance(s, str) else bytes(s)
+    return _wv(len(b) << 1) + b
+
 def _fv(n, v): return _wv((n << 3) | 0) + _wv(int(v))
 def _fs(n, s):
     b = s.encode() if isinstance(s, str) else bytes(s)
@@ -520,17 +524,17 @@ def _build_auth448(acc, mid, rc, rn):
     o += bytes([0x01, 0x35])
     o += _wv(mid)
     o += bytes.fromhex("1900e907000000000102020101")
-    o += _wv((len(b"IN") << 1)) + b"IN"
+    o += _wstr("IN")
     o += bytes.fromhex("0002030001000004")
-    o += _wv((len(CLIENT_VERSION) << 1)) + CLIENT_VERSION.encode()
-    o += _wv((len(UDP_DEVICE_ID) << 1)) + UDP_DEVICE_ID.encode()
+    o += _wstr(CLIENT_VERSION)
+    o += _wstr(UDP_DEVICE_ID)
     o += b"\x00" * 8
-    o += _wv((len(rc) << 1)) + rc.encode()
-    o += _wv((len(rn) << 1)) + rn.encode()
+    o += _wstr(rc)
+    o += _wstr(rn)
     o += bytes.fromhex(
         "000000000000000000000100000000000100000000000c00a0c5c7d7ebe598df110200")
-    o += _wv((len(UDP_CLIENT_IP) << 1)) + UDP_CLIENT_IP.encode()
-    o += _wv((len(UDP_DEVICE_HASH) << 1)) + UDP_DEVICE_HASH.encode()
+    o += _wstr(UDP_CLIENT_IP)
+    o += _wstr(UDP_DEVICE_HASH)
     o += b"\x00"
     return bytes(o)
 
@@ -565,15 +569,15 @@ def pkt_join448(acc, mid, nick, map_code, room_name, server_ip, key, mask,
     o += _wv(int(acc)) + _wv(int(mid))
     o += bytes.fromhex("0135") + _wv(int(mid))
     o += bytes.fromhex("2000e90700000100010202010104494e0002030001000004")
-    o += _wv(len(CLIENT_VERSION) << 1) + CLIENT_VERSION.encode()
-    o += _wv(len(_JOIN448_VERSION_CODE) << 1) + _JOIN448_VERSION_CODE.encode()
+    o += _wstr(CLIENT_VERSION)
+    o += _wstr(_JOIN448_VERSION_CODE)
     o += bytes.fromhex("0000000000") + _wv(int(acc))
-    o += _wv(len(nick) << 1) + nick.encode()
-    o += b"\x00" + _wv(len(map_code) << 1) + map_code.encode()
-    o += _wv(len(room_name) << 1) + room_name.encode()
+    o += _wstr(nick)
+    o += b"\x00" + _wstr(map_code)
+    o += _wstr(room_name)
     o += bytes.fromhex(
         "0000000000000000000100003a00000100000000010c00bcbcc6faaae3addf110200")
-    o += _wv(len(server_ip) << 1) + server_ip.encode()
+    o += _wstr(server_ip)
     o += b"\x00"
     return build_pkt(448, bytes(o), key, mask, reliable=True, order_id=order_id,
                      send_option=2, flags=1, msg_key=msg_key)

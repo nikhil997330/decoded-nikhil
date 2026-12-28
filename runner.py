@@ -1032,6 +1032,7 @@ class Runner:
         was_online = [False]
         ping_task = None
         idle_task = None
+        cmd100_logs = [0]
 
         async def tx(pkt):
             try:
@@ -1086,6 +1087,15 @@ class Runner:
                     total = len(self.joined_uids)
                     if total % 100 == 0:
                         self.log("info", f"JOINED total: {total} accounts")
+            if h["cmd"] == 100 and cmd100_logs[0] < 8:
+                cmd100_logs[0] += 1
+                try:
+                    plain = body_plain(h, data)
+                    hx = plain[:64].hex()
+                    txt = "".join(chr(b) if 32 <= b < 127 else "." for b in plain[:64])
+                    self.log("info", f"cmd=100 recv · hex={hx} · txt={txt}", uid)
+                except Exception as exc:
+                    self.log("info", f"cmd=100 recv · decode failed: {exc}", uid)
             oid = h.get("orderId")
             if oid is not None and h["cmd"] != 2:
                 # Only reliable (ordered) packets are acknowledged.
@@ -1147,9 +1157,6 @@ class Runner:
                 if highest > ack_next[0]:
                     ack_next[0] = highest
                     await send_ack(highest, force=True)
-
-        ping_task = asyncio.create_task(ping_loop())
-        idle_task = asyncio.create_task(idle_loop())
 
         try:
             # pkt_hello with up to 3 tries before giving up on this server.
